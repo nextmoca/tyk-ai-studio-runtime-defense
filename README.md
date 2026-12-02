@@ -171,7 +171,7 @@ The plugin governs OpenAI-compatible chat requests whose messages have string, `
 
 - A request in which any message has `content` of another JSON type (a number, boolean, or object), or a content array with an element that is not an object, a part whose `type` is not `text`, `image_url`, `input_audio`, `file`, or `refusal`, or a `text` part whose `text` is not a string. One such message leaves the whole request ungoverned.
 - A request with no non-empty `user` message to use as the task, or with a message that is not an object with a string `role`.
-- A request that repeats a JSON key at the top level, inside a message, or inside a content part. Parsers disagree on which value wins, so the plugin cannot tell which content the provider will read.
+- A request that repeats a key in the top-level body object, in a message object, or in a content-part object. Parsers disagree on which value wins, so the plugin cannot tell which content the provider will read.
 - Requests with no `messages` array, non-POST calls, and bodies that are not valid JSON. These are not chat requests and are never blocked.
 
 Messages with the legacy `function` role are never sent for selection and are never rewritten, even when the rest of the request is governed. Their content reaches the provider as sent.
