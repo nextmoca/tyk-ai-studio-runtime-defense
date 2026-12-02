@@ -106,7 +106,7 @@ func TestAgentToolLoopShapesAreParsedIntoTaskAndRecords(t *testing.T) {
 			want:     []wantRecord{{id: "tyk:0", kind: "tool_result", sourceKind: "tool", text: "tool text"}},
 		},
 		{
-			name: "system and developer parts are never records",
+			name: "system and developer parts are never context records",
 			body: `{"messages":[
                 {"role":"system","content":[{"type":"text","text":"system policy"}]},
                 {"role":"developer","content":[{"type":"text","text":"developer policy"}]},
@@ -139,7 +139,8 @@ func TestAgentToolLoopShapesAreParsedIntoTaskAndRecords(t *testing.T) {
 			if got := request.TaskPrompt(); got != tc.wantTask {
 				t.Fatalf("TaskPrompt() = %q, want %q", got, tc.wantTask)
 			}
-			records := request.Records()
+			// Instruction records are covered by instructions_test.go.
+			records := contextRecords(request.Records())
 			if len(records) != len(tc.want) {
 				t.Fatalf("records = %#v, want %d records", records, len(tc.want))
 			}

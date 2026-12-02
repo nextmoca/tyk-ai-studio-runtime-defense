@@ -12,7 +12,7 @@ The plugin governs OpenAI-compatible chat requests: JSON bodies with a `messages
 
 - The latest `user` message with non-empty text is the task and remains unchanged. Its text is its string `content`, or the `text` of its text parts joined with a newline.
 - Other `user` messages, `assistant` messages, and `tool` messages are eligible candidate context, wherever they sit in the conversation. This includes tool results that follow the task in an agent tool loop.
-- `system` and `developer` messages are not selected or rewritten.
+- `system` and `developer` messages and tool descriptions are sent whole as `instruction` records: never trimmed, and rewritten only where the hosted service quarantined a planted instruction (in `quarantine` or `enforce` mode).
 - Tool definitions, message order, message count, roles, IDs, names, and non-content fields are preserved.
 - Anything else is not governed, and by default it is sent upstream unchanged. See [Request shapes that are not governed](#request-shapes-that-are-not-governed).
 
@@ -26,7 +26,8 @@ For the next LLM call after a tool result, the application normally includes tha
 | `tool_calls`, `tool_call_id`, `name`, and other non-content fields | Not sent. Unchanged. |
 | `image_url`, `input_audio`, `file`, and `refusal` content parts | Not sent. Unchanged. |
 | The task message | Sent as the task. Unchanged. |
-| `system`, `developer`, and `function` messages | Not sent. Unchanged. |
+| `system` and `developer` messages, tool and parameter descriptions | Sent whole as `instruction` records. Never trimmed; a quarantined span is written back. |
+| `function` messages | Not sent. Unchanged. |
 
 Only text is sent for selection. Content inside an image, audio clip, or file, and the arguments of a tool call, reach the provider as sent.
 
@@ -118,7 +119,7 @@ When the hosted API selects context, the plugin rewrites the request in place an
 - if the API selected it, that field is replaced with the selected excerpt;
 - if the API did not select it, that field is replaced with the fixed marker `[Next Moca omitted nonessential context for this request.]`.
 
-The marker is the only text the plugin adds. System and developer messages and the task message are never changed. If the API returns selections that match no candidate, the original request is sent.
+The marker is the only text the plugin adds to context records. The task message is never changed; system and developer messages change only where the hosted service quarantined a planted instruction. If the API returns selections that match no candidate, the original request is sent.
 
 ### `blocked` in `quarantine`, and how `enforce` differs from the SDKs
 

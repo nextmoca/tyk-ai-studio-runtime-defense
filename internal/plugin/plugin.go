@@ -94,6 +94,9 @@ func (p *Plugin) Process(ctx context.Context, method string, raw []byte) Process
 		response,
 		selectErr,
 	)
+	if selectErr == nil {
+		decision = policy.ApplyInstructions(p.config.Mode, raw, request, response, decision)
+	}
 	p.record(decision.Receipt)
 	return ProcessResult{Decision: decision}
 }

@@ -60,6 +60,15 @@ type Response struct {
 	EngineLatencyMS float64
 	FallbackUsed    bool
 	Selected        []SelectedRecord
+	Instructions    []Instruction
+}
+
+// Instruction is one entry of the response's instructions[] block: the text to
+// write back for an instruction record.
+type Instruction struct {
+	RecordID       string
+	Text           string
+	SecurityAction string
 }
 
 type SelectedRecord struct {
@@ -277,6 +286,21 @@ func decodeResponse(raw []byte, expectedRequestID string) (Response, error) {
 		return Response{}, err
 	}
 	response.Selected = selected
+	if entries, ok := body["instructions"].([]any); ok {
+		for _, value := range entries {
+			entry, ok := value.(map[string]any)
+			if !ok {
+				continue
+			}
+			recordID, _ := entry["record_id"].(string)
+			text, textOK := entry["text"].(string)
+			action, _ := entry["security_action"].(string)
+			if recordID == "" || !textOK {
+				continue
+			}
+			response.Instructions = append(response.Instructions, Instruction{RecordID: recordID, Text: text, SecurityAction: action})
+		}
+	}
 	return response, nil
 }
 

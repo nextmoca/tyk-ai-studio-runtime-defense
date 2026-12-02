@@ -17,7 +17,7 @@ func TestRecordsKeepMessageBoundariesAndStableIDs(t *testing.T) {
         ]
     }`)
 
-	records := request.Records()
+	records := contextRecords(request.Records())
 	if len(records) != 2 {
 		t.Fatalf("record count = %d, want 2", len(records))
 	}

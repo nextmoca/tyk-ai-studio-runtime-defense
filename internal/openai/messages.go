@@ -50,6 +50,20 @@ type Request struct {
 	candidates   []candidate
 	taskIndex    int
 	functionRole bool
+	// instructions are system and developer text and tool descriptions. They
+	// are sent whole as kind "instruction" and rewritten only from the
+	// service's instructions[] block, never trimmed.
+	instructions []instruction
+}
+
+// instruction is one instruction text field: path addresses it from the body
+// root and source names it as a 0-based JSON field path.
+type instruction struct {
+	id         string
+	sourceKind string
+	source     string
+	path       []any
+	text       string
 }
 
 type message struct {
@@ -178,7 +192,156 @@ func Parse(raw []byte) (Request, Support, error) {
 			})
 		}
 	}
+	request.addInstructions()
 	return request, Supported, nil
+}
+
+// addInstructions registers system and developer message text and every
+// string "description" under the request's tools.
+func (r *Request) addInstructions() {
+	for index, message := range r.messages {
+		if message.role != "system" && message.role != "developer" {
+			continue
+		}
+		if message.parts == nil {
+			r.addInstruction(message.role, []any{"messages", index, "content"}, message.content)
+			continue
+		}
+		for partIndex, part := range message.parts {
+			if part.isText {
+				r.addInstruction(message.role, []any{"messages", index, "content", partIndex, "text"}, part.text)
+			}
+		}
+	}
+	rawTools, ok := r.root["tools"]
+	if !ok {
+		return
+	}
+	tools, err := decodeAny(rawTools)
+	if err != nil {
+		return
+	}
+	var walk func(path []any, node any)
+	walk = func(path []any, node any) {
+		switch typed := node.(type) {
+		case map[string]any:
+			keys := make([]string, 0, len(typed))
+			for key := range typed {
+				keys = append(keys, key)
+			}
+			sort.Strings(keys)
+			for _, key := range keys {
+				childPath := append(append([]any{}, path...), key)
+				if text, ok := typed[key].(string); ok && key == "description" {
+					r.addInstruction("tool", childPath, text)
+					continue
+				}
+				walk(childPath, typed[key])
+			}
+		case []any:
+			for index, child := range typed {
+				walk(append(append([]any{}, path...), index), child)
+			}
+		}
+	}
+	walk([]any{"tools"}, tools)
+}
+
+func (r *Request) addInstruction(sourceKind string, path []any, text string) {
+	if strings.TrimSpace(text) == "" {
+		return
+	}
+	var source strings.Builder
+	source.WriteString("openai_chat")
+	for _, part := range path {
+		if index, ok := part.(int); ok {
+			fmt.Fprintf(&source, "[%d]", index)
+		} else {
+			fmt.Fprintf(&source, ".%v", part)
+		}
+	}
+	r.instructions = append(r.instructions, instruction{
+		id: fmt.Sprintf("instruction-%d", len(r.instructions)), sourceKind: sourceKind,
+		source: source.String(), path: path, text: text,
+	})
+}
+
+// InstructionCount returns the number of instruction records sent for screening.
+func (r Request) InstructionCount() int { return len(r.instructions) }
+
+// RewriteInstructions writes each returned instruction text into the field it
+// was read from, on top of body. A missing entry, or the same text, leaves the
+// field unchanged; changed reports whether anything was written.
+func (r Request) RewriteInstructions(body []byte, texts map[string]string) (rewritten []byte, changed bool, err error) {
+	if len(r.instructions) == 0 || len(texts) == 0 {
+		return body, false, nil
+	}
+	root, err := decodeAny(body)
+	if err != nil {
+		return nil, false, err
+	}
+	for _, instruction := range r.instructions {
+		text, ok := texts[instruction.id]
+		if !ok || text == instruction.text {
+			continue
+		}
+		if err := setInstructionPath(root, instruction.path, text); err != nil {
+			return nil, false, fmt.Errorf("rewrite %s: %w", instruction.source, err)
+		}
+		changed = true
+	}
+	if !changed {
+		return body, false, nil
+	}
+	var out bytes.Buffer
+	encoder := json.NewEncoder(&out)
+	encoder.SetEscapeHTML(false)
+	if err := encoder.Encode(root); err != nil {
+		return nil, false, err
+	}
+	return bytes.TrimRight(out.Bytes(), "\n"), true, nil
+}
+
+// decodeAny decodes JSON keeping numbers as written.
+func decodeAny(raw []byte) (any, error) {
+	decoder := json.NewDecoder(bytes.NewReader(raw))
+	decoder.UseNumber()
+	var value any
+	if err := decoder.Decode(&value); err != nil {
+		return nil, err
+	}
+	return value, nil
+}
+
+// setPath writes value at path inside root; every step must already exist.
+func setInstructionPath(root any, path []any, value string) error {
+	node := root
+	for i, part := range path {
+		last := i == len(path)-1
+		switch key := part.(type) {
+		case string:
+			object, ok := node.(map[string]any)
+			if !ok {
+				return fmt.Errorf("path step %v is not an object", part)
+			}
+			if last {
+				object[key] = value
+				return nil
+			}
+			node = object[key]
+		case int:
+			array, ok := node.([]any)
+			if !ok || key < 0 || key >= len(array) {
+				return fmt.Errorf("path step %v is not an array index", part)
+			}
+			if last {
+				array[key] = value
+				return nil
+			}
+			node = array[key]
+		}
+	}
+	return fmt.Errorf("empty path")
 }
 
 // parseContent reads a message's content. String content is returned as is.
@@ -322,7 +485,7 @@ func scanObjectKeys(raw []byte) (map[string]struct{}, bool, error) {
 }
 
 func (r Request) Records() []Record {
-	records := make([]Record, 0, len(r.candidates))
+	records := make([]Record, 0, len(r.candidates)+len(r.instructions))
 	for _, candidate := range r.candidates {
 		role := r.messages[candidate.messageIndex].role
 		records = append(records, Record{
@@ -331,6 +494,12 @@ func (r Request) Records() []Record {
 			Source:     "tyk-ai-studio",
 			SourceKind: sourceKind(role),
 			Text:       candidate.text,
+		})
+	}
+	for _, instruction := range r.instructions {
+		records = append(records, Record{
+			ID: instruction.id, Kind: "instruction", Source: instruction.source,
+			SourceKind: instruction.sourceKind, Text: instruction.text,
 		})
 	}
 	return records

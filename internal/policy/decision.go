@@ -216,3 +216,38 @@ func (d Decision) Error() error {
 	}
 	return fmt.Errorf("Next Moca blocked unsafe context")
 }
+
+// InstructionRewriter writes the service's instructions[] text back into the
+// request body.
+type InstructionRewriter interface {
+	RewriteInstructions(body []byte, texts map[string]string) ([]byte, bool, error)
+}
+
+// ApplyInstructions writes quarantined instruction text (system and developer
+// prompts, tool descriptions) over the decided body. It applies only in a
+// screening mode and never to a blocked request; an entry the service did not
+// return leaves its field unchanged, and a failed write keeps the decision.
+func ApplyInstructions(mode config.Mode, original []byte, request InstructionRewriter, response needlepath.Response, decision Decision) Decision {
+	if decision.Kind == Block || !mode.Screens() || len(response.Instructions) == 0 {
+		return decision
+	}
+	texts := make(map[string]string, len(response.Instructions))
+	for _, instruction := range response.Instructions {
+		if strings.EqualFold(instruction.SecurityAction, "quarantine") {
+			texts[instruction.RecordID] = instruction.Text
+		}
+	}
+	base := decision.Body
+	if base == nil {
+		base = original
+	}
+	body, changed, err := request.RewriteInstructions(base, texts)
+	if err != nil || !changed {
+		return decision
+	}
+	receipt := decision.Receipt
+	if decision.Kind != Transform {
+		receipt.Reason = "instructions_quarantined"
+	}
+	return Decision{Kind: Transform, Body: body, Receipt: receipt}
+}
