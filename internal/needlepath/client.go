@@ -6,6 +6,7 @@ import (
 	"crypto/rand"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -115,7 +116,32 @@ func NewClient(cfg config.Config, httpClient HTTPDoer) *Client {
 	}
 }
 
+// errInstructionKindUnsupported is a 400 unknown_record_kind from a service
+// that predates the instruction record kind (2026-12).
+var errInstructionKindUnsupported = errors.New("Needlepath does not accept instruction records")
+
+// Select sends the request. A service that predates the instruction record
+// kind rejects the whole call; the context records are then sent again
+// without the instruction records, so they are still screened.
 func (c *Client) Select(ctx context.Context, request Request) (Response, error) {
+	response, err := c.selectOnce(ctx, request)
+	if !errors.Is(err, errInstructionKindUnsupported) {
+		return response, err
+	}
+	records := make([]Record, 0, len(request.Records))
+	for _, record := range request.Records {
+		if record.Kind != "instruction" {
+			records = append(records, record)
+		}
+	}
+	if len(records) == 0 || len(records) == len(request.Records) {
+		return Response{}, err
+	}
+	request.Records = records
+	return c.selectOnce(ctx, request)
+}
+
+func (c *Client) selectOnce(ctx context.Context, request Request) (Response, error) {
 	if strings.TrimSpace(request.TaskPrompt) == "" {
 		return Response{}, newError(ClassRequest, fmt.Errorf("task prompt is required"))
 	}
@@ -165,6 +191,12 @@ func (c *Client) send(ctx context.Context, body []byte, requestID string) (Respo
 	}
 	defer httpResponse.Body.Close()
 
+	if httpResponse.StatusCode == http.StatusBadRequest {
+		detail, _ := io.ReadAll(io.LimitReader(httpResponse.Body, 4096))
+		if bytes.Contains(detail, []byte("unknown_record_kind")) {
+			return Response{}, newError(ClassRequest, errInstructionKindUnsupported)
+		}
+	}
 	if httpResponse.StatusCode < http.StatusOK || httpResponse.StatusCode >= http.StatusMultipleChoices {
 		return Response{}, newError(
 			classForStatus(httpResponse.StatusCode),
