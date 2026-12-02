@@ -8,15 +8,28 @@ Read [Failure handling](#failure-handling) before relying on `enforce`: by defau
 
 ## Supported request shape
 
-V1 supports OpenAI-compatible JSON requests whose `messages` values have string `content` fields.
+The plugin governs OpenAI-compatible chat requests: JSON bodies with a `messages` array. A message's `content` may be a string, `null`, absent, or an array of content parts.
 
-- The final non-empty `user` message is the task and remains unchanged.
-- Earlier `user` messages, `assistant` messages, and `tool` messages are eligible candidate context.
-- `system` and `developer` messages are not selected or rewritten.
+- The latest `user` message with non-empty text is the task and remains unchanged. Its text is its string `content`, or the `text` of its text parts joined with a newline.
+- Other `user` messages, `assistant` messages, and `tool` messages are eligible candidate context, wherever they sit in the conversation. This includes tool results that follow the task in an agent tool loop.
+- `system` and `developer` messages and tool descriptions are sent whole as `instruction` records: never trimmed, and rewritten only where the hosted service quarantined a planted instruction (in `quarantine` or `enforce` mode).
 - Tool definitions, message order, message count, roles, IDs, names, and non-content fields are preserved.
 - Anything else is not governed, and by default it is sent upstream unchanged. See [Request shapes that are not governed](#request-shapes-that-are-not-governed).
 
 For the next LLM call after a tool result, the application normally includes that result as a `tool` message. The plugin then treats that message as eligible context before the model reads it.
+
+| Part of a request | Handling |
+| --- | --- |
+| String `content` of an eligible `user`, `assistant`, or `tool` message | Sent for selection as one record. Rewritten in place. |
+| A `{"type": "text"}` part in the `content` array of an eligible message | Sent for selection as its own record. Only that part's `text` is rewritten. |
+| `null` or absent `content`, such as an `assistant` message that carries only `tool_calls` | Not sent. Unchanged. |
+| `tool_calls`, `tool_call_id`, `name`, and other non-content fields | Not sent. Unchanged. |
+| `image_url`, `input_audio`, `file`, and `refusal` content parts | Not sent. Unchanged. |
+| The task message | Sent as the task. Unchanged. |
+| `system` and `developer` messages, tool and parameter descriptions | Sent whole as `instruction` records. Never trimmed; a quarantined span is written back. |
+| `function` messages | Not sent. Unchanged. |
+
+Only text is sent for selection. Content inside an image, audio clip, or file, and the arguments of a tool call, reach the provider as sent.
 
 ## Configure the gateway
 
@@ -93,20 +106,20 @@ In every mode, a normal fallback (the hosted API declined to select) sends the o
 
 ### What a `sanitized_fallback` does
 
-The hosted API returns one rendered packet for a `sanitized_fallback`. The plugin applies it only when there is exactly one eligible candidate message, replacing that message's content with the packet. In `quarantine` and `enforce` the plugin never sends the original request after a `sanitized_fallback`. It blocks (HTTP 403) when:
+The hosted API returns one rendered packet for a `sanitized_fallback`. The plugin applies it only when there is exactly one eligible candidate record, replacing that record's content or part text with the packet. In `quarantine` and `enforce` the plugin never sends the original request after a `sanitized_fallback`. It blocks (HTTP 403) when:
 
-- there is more than one candidate message, because one packet cannot be split across messages without concatenating them;
+- there is more than one candidate record, because one packet cannot be split across records without concatenating them;
 - the rendered packet is empty;
 - the request cannot be rewritten.
 
 ### What happens to unselected messages
 
-When the hosted API selects context, the plugin rewrites the request in place and keeps the message count, order, roles, IDs, and other fields. For each eligible candidate message:
+When the hosted API selects context, the plugin rewrites the request in place and keeps the message count, order, roles, IDs, content parts, and other fields. For each eligible candidate record (a message's string `content`, or one text part's `text`):
 
-- if the API selected it, its `content` is replaced with the selected excerpt;
-- if the API did not select it, its `content` is replaced with the fixed marker `[Next Moca omitted nonessential context for this request.]`.
+- if the API selected it, that field is replaced with the selected excerpt;
+- if the API did not select it, that field is replaced with the fixed marker `[Next Moca omitted nonessential context for this request.]`.
 
-The marker is the only text the plugin adds. System and developer messages and the final user message are never changed. If the API returns selections that match no candidate, the original request is sent.
+The marker is the only text the plugin adds to context records. The task message is never changed; system and developer messages change only where the hosted service quarantined a planted instruction. If the API returns selections that match no candidate, the original request is sent.
 
 ### `blocked` in `quarantine`, and how `enforce` differs from the SDKs
 
@@ -155,16 +168,16 @@ The default timeout is 3 seconds. The plugin makes one attempt per request, does
 
 ## Request shapes that are not governed
 
-The plugin governs OpenAI-compatible chat requests whose messages have string `content`. In every mode, including `enforce`, these requests are **not** governed and by default are sent upstream unchanged:
+The plugin governs OpenAI-compatible chat requests whose messages have string, `null`, absent, or content-part array `content`. In every mode, including `enforce`, these requests are **not** governed and by default are sent upstream unchanged:
 
-- A request in which any message has array `content` (multimodal or typed parts). One such message leaves the whole request ungoverned.
+- A request in which any message has `content` of another JSON type (a number, boolean, or object), or a content array with an element that is not an object, a part whose `type` is not `text`, `image_url`, `input_audio`, `file`, or `refusal`, or a `text` part whose `text` is not a string. One such message leaves the whole request ungoverned.
 - A request with no non-empty `user` message to use as the task, or with a message that is not an object with a string `role`.
-- A request that repeats a JSON key at the top level or inside a message. Parsers disagree on which value wins, so the plugin cannot tell which content the provider will read.
+- A request that repeats a key in the top-level body object, in a message object, or in a content-part object. Parsers disagree on which value wins, so the plugin cannot tell which content the provider will read.
 - Requests with no `messages` array, non-POST calls, and bodies that are not valid JSON. These are not chat requests and are never blocked.
 
 Messages with the legacy `function` role are never sent for selection and are never rewritten, even when the rest of the request is governed. Their content reaches the provider as sent.
 
-Set `unsupported_shape` to `block` to refuse, in `quarantine` and `enforce`, any chat request in the first three groups or containing a `function`-role message. The plugin then returns HTTP 422 with a `context_security_unsupported_request` error body and does not call the upstream provider. Use it only if your clients send plain string content.
+Set `unsupported_shape` to `block` to refuse, in `quarantine` and `enforce`, any chat request in the first three groups or containing a `function`-role message. The plugin then returns HTTP 422 with a `context_security_unsupported_request` error body and does not call the upstream provider. Use it only if your clients send the supported content shapes.
 
 ## Fail-open and security boundaries
 

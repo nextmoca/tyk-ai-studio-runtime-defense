@@ -41,15 +41,17 @@ Then:
 4. Inspect content-free receipts, then promote a measured canary to `active`
    or `enforce`.
 
-The plugin supports OpenAI-compatible chat requests with string message
-content. See the [integration README](https://github.com/nextmoca/tyk-ai-studio-runtime-defense)
+The plugin supports OpenAI-compatible chat requests with string, `null`, or
+content-part message content. Text is sent for selection; image, audio, file,
+and refusal parts pass unchanged. See the
+[integration README](https://github.com/nextmoca/tyk-ai-studio-runtime-defense)
 for modes, unsupported-shape handling, failures, and configuration details.
 
 ## Before You Install
 
-- Eligible context leaves the gateway in every mode, including `shadow`: the
-  final user prompt plus earlier user, assistant, and tool messages are sent
-  to `api.nextmoca.com`. System and developer messages are not sent.
+- When a request has eligible context, it leaves the gateway in every mode,
+  including `shadow`: the task prompt plus the text of other user, assistant,
+  and tool messages is sent to `api.nextmoca.com`. System and developer messages are not sent.
 - In `active`, `quarantine`, and `enforce`, the hosted service can rewrite
   candidate message content before it reaches the configured LLM provider.
 - Each supported chat request makes one synchronous hosted call. The default

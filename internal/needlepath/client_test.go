@@ -398,3 +398,40 @@ func TestSelectDoesNotFollowRedirects(t *testing.T) {
 		t.Fatalf("hits = (source %d, target %d), want (1, 0): a redirect must not replay the request", sourceHits, targetHits)
 	}
 }
+
+// A service older than the instruction kind answers 400 unknown_record_kind for
+// the whole call; the context records are sent again without the instructions.
+func TestSelectRetriesWithoutInstructionRecordsOnAnOlderService(t *testing.T) {
+	var kinds [][]string
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var body struct {
+			RequestID string `json:"request_id"`
+			Records   []struct {
+				Kind string `json:"kind"`
+			} `json:"records"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		var sent []string
+		for _, record := range body.Records {
+			sent = append(sent, record.Kind)
+		}
+		kinds = append(kinds, sent)
+		for _, kind := range sent {
+			if kind == "instruction" {
+				w.WriteHeader(http.StatusBadRequest)
+				_, _ = w.Write([]byte(`{"error":"bad_request","reason":"unknown_record_kind"}`))
+				return
+			}
+		}
+		_, _ = w.Write([]byte(`{"request_id":"` + body.RequestID + `","outcome":"stood_down","fallback_used":false,"rendered_context":"","tokens_before":0,"tokens_after":0,"tokens_saved":0,"engine_latency_ms":1,"selected":[]}`))
+	}))
+	defer server.Close()
+	client := NewClient(testConfig(server.URL, config.ModeQuarantine), server.Client())
+	_, err := client.Select(context.Background(), Request{TaskPrompt: "p", Records: []Record{
+		{ID: "instruction-0", Kind: "instruction", Text: "system"},
+		{ID: "tyk:3", Kind: "tool_result", Text: "tool"},
+	}})
+	if err != nil || len(kinds) != 2 || len(kinds[1]) != 1 || kinds[1][0] != "tool_result" {
+		t.Fatalf("err=%v calls=%v", err, kinds)
+	}
+}

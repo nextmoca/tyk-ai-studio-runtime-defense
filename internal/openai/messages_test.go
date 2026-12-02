@@ -17,7 +17,7 @@ func TestRecordsKeepMessageBoundariesAndStableIDs(t *testing.T) {
         ]
     }`)
 
-	records := request.Records()
+	records := contextRecords(request.Records())
 	if len(records) != 2 {
 		t.Fatalf("record count = %d, want 2", len(records))
 	}
@@ -144,17 +144,14 @@ func TestRewriteSelectedMapsAutochunkChildrenToTheirParentInSourceOrder(t *testi
 	}
 }
 
-func TestContentArraysAreUnsupported(t *testing.T) {
-	_, support, err := Parse([]byte(`{
+func TestContentPartArraysAreSupported(t *testing.T) {
+	request := mustParse(t, `{
         "messages":[
             {"role":"user","content":[{"type":"text","text":"What is the code?"}]}
         ]
-    }`))
-	if err != nil {
-		t.Fatalf("Parse() error = %v", err)
-	}
-	if support != ContentParts {
-		t.Fatalf("support = %q, want %q", support, ContentParts)
+    }`)
+	if got := request.TaskPrompt(); got != "What is the code?" {
+		t.Fatalf("TaskPrompt() = %q", got)
 	}
 }
 
