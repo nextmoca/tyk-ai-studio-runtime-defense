@@ -29,8 +29,10 @@ const (
 	// NotChat means the body carries no usable messages array, so it is not a
 	// chat request this adapter applies to.
 	NotChat Support = "not_chat"
-	// ContentParts means a message carries a content array (multimodal or
-	// typed parts) that this version cannot select or rewrite.
+	// ContentParts means a message's content is not a string, null, or an
+	// array of content parts, or a content part is not an object of a known
+	// type, or a text part has no string text. The adapter cannot tell what
+	// the provider will read from such a message.
 	ContentParts Support = "content_parts"
 	// InvalidMessage means a message is not an object with a string role.
 	InvalidMessage Support = "invalid_message"
@@ -43,17 +45,42 @@ const (
 )
 
 type Request struct {
-	root             map[string]json.RawMessage
-	messages         []message
-	candidateIndexes []int
-	taskIndex        int
-	functionRole     bool
+	root         map[string]json.RawMessage
+	messages     []message
+	candidates   []candidate
+	taskIndex    int
+	functionRole bool
 }
 
 type message struct {
-	fields  map[string]json.RawMessage
-	role    string
+	fields map[string]json.RawMessage
+	role   string
+	// content is the message's string content. It is empty when the content
+	// is missing, null, or an array of parts.
 	content string
+	// parts holds the content-part array, when content is one.
+	parts []contentPart
+}
+
+// contentPart is one element of an OpenAI content-part array. Only parts of
+// type "text" carry text the adapter reads; every other part is kept as its
+// original JSON.
+type contentPart struct {
+	raw    json.RawMessage
+	fields map[string]json.RawMessage
+	isText bool
+	text   string
+}
+
+// candidate is one record sent for selection: the string content of a
+// message, or the text of one text part of a message.
+type candidate struct {
+	id           string
+	messageIndex int
+	// partIndex is the position of the text part in the content array, or
+	// -1 when the record is the message's string content.
+	partIndex int
+	text      string
 }
 
 // Parse inspects an OpenAI-compatible request body. The returned Support says
@@ -98,11 +125,9 @@ func Parse(raw []byte) (Request, Support, error) {
 		if !ok || role == "" {
 			return Request{}, InvalidMessage, nil
 		}
-		content, hasContent, isString := stringOrMissingField(fields, "content")
-		if hasContent && !isString {
-			// Multimodal content arrays need a provider-aware adapter rather than
-			// a lossy string coercion.
-			return Request{}, ContentParts, nil
+		content, parts, support := parseContent(fields)
+		if support != Supported {
+			return Request{}, support, nil
 		}
 		if role == "function" {
 			// Legacy function-role results are never selected or rewritten.
@@ -112,11 +137,12 @@ func Parse(raw []byte) (Request, Support, error) {
 			fields:  fields,
 			role:    role,
 			content: content,
+			parts:   parts,
 		})
 	}
 
 	for index := len(request.messages) - 1; index >= 0; index-- {
-		if request.messages[index].role == "user" && strings.TrimSpace(request.messages[index].content) != "" {
+		if request.messages[index].role == "user" && strings.TrimSpace(request.messages[index].text()) != "" {
 			request.taskIndex = index
 			break
 		}
@@ -126,12 +152,132 @@ func Parse(raw []byte) (Request, Support, error) {
 	}
 
 	for index, message := range request.messages {
-		if !isCandidate(message.role, index, request.taskIndex) || strings.TrimSpace(message.content) == "" {
+		if !isCandidate(message.role, index, request.taskIndex) {
 			continue
 		}
-		request.candidateIndexes = append(request.candidateIndexes, index)
+		if message.parts == nil {
+			if strings.TrimSpace(message.content) != "" {
+				request.candidates = append(request.candidates, candidate{
+					id:           recordID(index),
+					messageIndex: index,
+					partIndex:    -1,
+					text:         message.content,
+				})
+			}
+			continue
+		}
+		for partIndex, part := range message.parts {
+			if !part.isText || strings.TrimSpace(part.text) == "" {
+				continue
+			}
+			request.candidates = append(request.candidates, candidate{
+				id:           partRecordID(index, partIndex),
+				messageIndex: index,
+				partIndex:    partIndex,
+				text:         part.text,
+			})
+		}
 	}
 	return request, Supported, nil
+}
+
+// parseContent reads a message's content. String content is returned as is.
+// Missing or null content has no text. An array is read as OpenAI content
+// parts: each element must be an object whose type is "text" (with string
+// text) or one of nonTextPartTypes, which are kept unchanged. Any other
+// content value or part is not supported.
+func parseContent(fields map[string]json.RawMessage) (string, []contentPart, Support) {
+	raw, ok := fields["content"]
+	if !ok {
+		return "", nil, Supported
+	}
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 {
+		return "", nil, ContentParts
+	}
+	switch trimmed[0] {
+	case 'n':
+		if string(trimmed) == "null" {
+			return "", nil, Supported
+		}
+		return "", nil, ContentParts
+	case '"':
+		var content string
+		if err := json.Unmarshal(trimmed, &content); err != nil {
+			return "", nil, ContentParts
+		}
+		return content, nil, Supported
+	case '[':
+		var rawParts []json.RawMessage
+		if err := json.Unmarshal(trimmed, &rawParts); err != nil {
+			return "", nil, ContentParts
+		}
+		parts := make([]contentPart, 0, len(rawParts))
+		for _, rawPart := range rawParts {
+			part, support := parseContentPart(rawPart)
+			if support != Supported {
+				return "", nil, support
+			}
+			parts = append(parts, part)
+		}
+		return "", parts, Supported
+	default:
+		return "", nil, ContentParts
+	}
+}
+
+// nonTextPartTypes are the OpenAI chat content-part types that carry no text
+// the adapter sends for selection. They are kept unchanged.
+var nonTextPartTypes = map[string]struct{}{
+	"image_url":   {},
+	"input_audio": {},
+	"file":        {},
+	"refusal":     {},
+}
+
+func parseContentPart(raw json.RawMessage) (contentPart, Support) {
+	var fields map[string]json.RawMessage
+	if err := json.Unmarshal(raw, &fields); err != nil || fields == nil {
+		return contentPart{}, ContentParts
+	}
+	if _, duplicate, err := scanObjectKeys(raw); err != nil || duplicate {
+		return contentPart{}, DuplicateKeys
+	}
+	partType, ok := stringField(fields, "type")
+	if !ok {
+		return contentPart{}, ContentParts
+	}
+	part := contentPart{raw: raw, fields: fields}
+	if _, skipped := nonTextPartTypes[partType]; skipped {
+		return part, Supported
+	}
+	if partType != "text" {
+		// A part type the adapter does not know may carry text the provider
+		// reads, so the request is not governed rather than half-read.
+		return contentPart{}, ContentParts
+	}
+	text, ok := stringField(fields, "text")
+	if !ok {
+		return contentPart{}, ContentParts
+	}
+	part.isText = true
+	part.text = text
+	return part, Supported
+}
+
+// text is the user-authored text of a message: its string content, or the
+// text of its text parts joined with a newline.
+func (m message) text() string {
+	if m.parts == nil {
+		return m.content
+	}
+	texts := make([]string, 0, len(m.parts))
+	for _, part := range m.parts {
+		if part.isText {
+			texts = append(texts, part.text)
+		}
+	}
+	return strings.Join(texts, "\n")
 }
 
 // HasFunctionRole reports whether the request carries a legacy function-role
@@ -176,15 +322,15 @@ func scanObjectKeys(raw []byte) (map[string]struct{}, bool, error) {
 }
 
 func (r Request) Records() []Record {
-	records := make([]Record, 0, len(r.candidateIndexes))
-	for _, index := range r.candidateIndexes {
-		message := r.messages[index]
+	records := make([]Record, 0, len(r.candidates))
+	for _, candidate := range r.candidates {
+		role := r.messages[candidate.messageIndex].role
 		records = append(records, Record{
-			ID:         recordID(index),
-			Kind:       recordKind(message.role),
+			ID:         candidate.id,
+			Kind:       recordKind(role),
 			Source:     "tyk-ai-studio",
-			SourceKind: sourceKind(message.role),
-			Text:       message.content,
+			SourceKind: sourceKind(role),
+			Text:       candidate.text,
 		})
 	}
 	return records
@@ -194,11 +340,11 @@ func (r Request) TaskPrompt() string {
 	if r.taskIndex < 0 || r.taskIndex >= len(r.messages) {
 		return ""
 	}
-	return r.messages[r.taskIndex].content
+	return r.messages[r.taskIndex].text()
 }
 
 func (r Request) CandidateCount() int {
-	return len(r.candidateIndexes)
+	return len(r.candidates)
 }
 
 func (r Request) HasCandidate(id string) bool {
@@ -207,61 +353,68 @@ func (r Request) HasCandidate(id string) bool {
 }
 
 // IsLiteralCandidate reports whether excerpt occurs verbatim in the source
-// candidate message addressed by id. Child IDs emitted by the hosted
-// autochunker are mapped to their parent message before this check.
+// candidate record addressed by id. Child IDs emitted by the hosted
+// autochunker are mapped to their parent record before this check.
 func (r Request) IsLiteralCandidate(id, excerpt string) bool {
-	parentID, _, ok := r.candidateForSelection(id)
+	position, _, ok := r.candidateForSelection(id)
 	if !ok || strings.TrimSpace(excerpt) == "" {
 		return false
 	}
-	for _, index := range r.candidateIndexes {
-		if recordID(index) == parentID {
-			return strings.Contains(r.messages[index].content, excerpt)
-		}
-	}
-	return false
+	return strings.Contains(r.candidates[position].text, excerpt)
 }
 
+// RewriteSelected writes each candidate record's replacement into the field
+// the record came from: the message's string content, or the text of that
+// content part. A candidate with selected excerpts receives them in chunk
+// order; any other candidate receives the omission marker. No other field,
+// part, or message is changed.
 func (r Request) RewriteSelected(excerpts map[string]string) ([]byte, error) {
 	if len(excerpts) == 0 {
 		return nil, fmt.Errorf("at least one selected record excerpt is required")
 	}
-	grouped := make(map[string][]selectedExcerpt, len(excerpts))
+	grouped := make(map[int][]selectedExcerpt, len(excerpts))
 	for id, excerpt := range excerpts {
-		parentID, partIndex, ok := r.candidateForSelection(id)
+		position, chunkIndex, ok := r.candidateForSelection(id)
 		if !ok || strings.TrimSpace(excerpt) == "" {
 			continue
 		}
-		grouped[parentID] = append(grouped[parentID], selectedExcerpt{
-			partIndex: partIndex,
+		grouped[position] = append(grouped[position], selectedExcerpt{
+			partIndex: chunkIndex,
 			text:      excerpt,
 		})
 	}
 	if len(grouped) == 0 {
 		return nil, fmt.Errorf("no selected excerpts match candidate messages")
 	}
-	for parentID := range grouped {
-		sort.SliceStable(grouped[parentID], func(left, right int) bool {
-			return grouped[parentID][left].partIndex < grouped[parentID][right].partIndex
+	for position := range grouped {
+		sort.SliceStable(grouped[position], func(left, right int) bool {
+			return grouped[position][left].partIndex < grouped[position][right].partIndex
 		})
+	}
+
+	// replacements[messageIndex][partIndex] is the new text for one
+	// candidate; partIndex -1 is the message's string content.
+	replacements := make(map[int]map[int]string, len(r.candidates))
+	for position, candidate := range r.candidates {
+		content := OmissionMarker
+		if parts, selected := grouped[position]; selected {
+			content = joinSelectedExcerpts(parts)
+		}
+		if replacements[candidate.messageIndex] == nil {
+			replacements[candidate.messageIndex] = make(map[int]string)
+		}
+		replacements[candidate.messageIndex][candidate.partIndex] = content
 	}
 
 	rewrittenMessages := make([]json.RawMessage, 0, len(r.messages))
 	for index, message := range r.messages {
 		fields := copyFields(message.fields)
-		if containsIndex(r.candidateIndexes, index) {
-			parts, selected := grouped[recordID(index)]
-			content := ""
-			if selected {
-				content = joinSelectedExcerpts(parts)
-			} else {
-				content = OmissionMarker
-			}
-			encoded, err := json.Marshal(content)
+		if replaced, ok := replacements[index]; ok {
+			content, err := rewriteContent(message, replaced)
 			if err != nil {
-				return nil, fmt.Errorf("encode selected content: %w", err)
+				return nil, fmt.Errorf("encode message %d content: %w", index, err)
 			}
-			fields["content"] = encoded
+			fields["content"] = content
 		}
 		encoded, err := json.Marshal(fields)
 		if err != nil {
@@ -283,6 +436,36 @@ func (r Request) RewriteSelected(excerpts map[string]string) ([]byte, error) {
 	return encodedRoot, nil
 }
 
+// rewriteContent encodes a message's content with replacement text. For string
+// content the replacement keyed -1 becomes the new string. For a content-part
+// array only the "text" field of each replaced part changes; every other part
+// keeps its original JSON.
+func rewriteContent(message message, replaced map[int]string) (json.RawMessage, error) {
+	if message.parts == nil {
+		return json.Marshal(replaced[-1])
+	}
+	parts := make([]json.RawMessage, 0, len(message.parts))
+	for partIndex, part := range message.parts {
+		text, ok := replaced[partIndex]
+		if !ok {
+			parts = append(parts, part.raw)
+			continue
+		}
+		encodedText, err := json.Marshal(text)
+		if err != nil {
+			return nil, err
+		}
+		fields := copyFields(part.fields)
+		fields["text"] = encodedText
+		encodedPart, err := json.Marshal(fields)
+		if err != nil {
+			return nil, err
+		}
+		parts = append(parts, encodedPart)
+	}
+	return json.Marshal(parts)
+}
+
 type selectedExcerpt struct {
 	partIndex int
 	text      string
@@ -296,34 +479,35 @@ func joinSelectedExcerpts(parts []selectedExcerpt) string {
 	return strings.Join(content, "\n\n")
 }
 
-// candidateForSelection resolves an internal delivery ID to the candidate
-// message it belongs to. The hosted Select API retains the original record ID
-// and returns a separate one-based chunk_index; the thin client combines those
-// fields into "<original-id>#<one-based-part>" only for delivery. An unsplit
-// record retains its original ID. Unknown or malformed IDs are rejected.
-func (r Request) candidateForSelection(id string) (string, int, bool) {
-	for _, index := range r.candidateIndexes {
-		parentID := recordID(index)
-		if id == parentID {
-			return parentID, 0, true
+// candidateForSelection resolves an internal delivery ID to the position of
+// the candidate record it belongs to and its one-based chunk index (0 for an
+// unsplit record). The hosted Select API retains the original record ID and
+// returns a separate one-based chunk_index; the thin client combines those
+// fields into "<original-id>#<one-based-part>" only for delivery. Record IDs
+// never contain "#", so the split is unambiguous. Unknown or malformed IDs are
+// rejected.
+func (r Request) candidateForSelection(id string) (int, int, bool) {
+	for position, candidate := range r.candidates {
+		if id == candidate.id {
+			return position, 0, true
 		}
-		part, found := strings.CutPrefix(id, parentID+"#")
+		part, found := strings.CutPrefix(id, candidate.id+"#")
 		if !found {
 			continue
 		}
-		partIndex, err := strconv.Atoi(part)
-		if err == nil && partIndex > 0 {
-			return parentID, partIndex, true
+		chunkIndex, err := strconv.Atoi(part)
+		if err == nil && chunkIndex > 0 {
+			return position, chunkIndex, true
 		}
 	}
-	return "", 0, false
+	return 0, 0, false
 }
 
 func (r Request) RewriteSingleCandidate(rendered string) ([]byte, error) {
 	if r.CandidateCount() != 1 {
 		return nil, fmt.Errorf("single-candidate rewrite requires exactly one candidate record")
 	}
-	return r.RewriteSelected(map[string]string{recordID(r.candidateIndexes[0]): rendered})
+	return r.RewriteSelected(map[string]string{r.candidates[0].id: rendered})
 }
 
 func isCandidate(role string, index, taskIndex int) bool {
@@ -353,14 +537,23 @@ func sourceKind(role string) string {
 	case "tool":
 		return "tool"
 	case "assistant":
-		return "agent"
+		// The hosted API's source_kind enum has no class for model-authored
+		// text, so assistant messages are sent as "unknown".
+		return "unknown"
 	default:
 		return "user"
 	}
 }
 
+// recordID is the record ID for a message's string content.
 func recordID(index int) string {
 	return fmt.Sprintf("tyk:%d", index)
+}
+
+// partRecordID is the record ID for one text part of a message's content
+// array; partIndex is the part's position in that array.
+func partRecordID(index, partIndex int) string {
+	return fmt.Sprintf("tyk:%d.p%d", index, partIndex)
 }
 
 func stringField(fields map[string]json.RawMessage, key string) (string, bool) {
@@ -375,31 +568,10 @@ func stringField(fields map[string]json.RawMessage, key string) (string, bool) {
 	return value, true
 }
 
-func stringOrMissingField(fields map[string]json.RawMessage, key string) (string, bool, bool) {
-	raw, ok := fields[key]
-	if !ok || string(raw) == "null" {
-		return "", ok, true
-	}
-	var value string
-	if err := json.Unmarshal(raw, &value); err != nil {
-		return "", true, false
-	}
-	return value, true, true
-}
-
 func copyFields(fields map[string]json.RawMessage) map[string]json.RawMessage {
 	copy := make(map[string]json.RawMessage, len(fields))
 	for key, value := range fields {
 		copy[key] = append(json.RawMessage(nil), value...)
 	}
 	return copy
-}
-
-func containsIndex(indexes []int, target int) bool {
-	for _, index := range indexes {
-		if index == target {
-			return true
-		}
-	}
-	return false
 }

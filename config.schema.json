@@ -74,7 +74,7 @@
       "type": "string",
       "enum": ["pass", "block"],
       "default": "pass",
-      "description": "In quarantine and enforce, what to do with a chat request the plugin cannot govern (content arrays, function-role messages, duplicate JSON keys). pass sends the original request upstream; block refuses it with 422."
+      "description": "In quarantine and enforce, what to do with a chat request the plugin cannot govern (unreadable message content, function-role messages, duplicate JSON keys). pass sends the original request upstream; block refuses it with 422."
     },
     "breaker_failures": {
       "type": "integer",
